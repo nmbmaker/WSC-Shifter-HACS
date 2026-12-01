@@ -15,9 +15,11 @@ from .const import (
     CONF_CLOUD_URL,
     CONF_COMMUTE_AFTER_MIN,
     CONF_COMMUTE_BEFORE_MIN,
+    CONF_DAY_RESET_SCHEDULE,
     DEFAULT_BACKUP_SUBDIR,
     DEFAULT_COMMUTE_AFTER_MIN,
     DEFAULT_COMMUTE_BEFORE_MIN,
+    DEFAULT_DAY_RESET_SCHEDULE,
     DEFAULT_SCAN_INTERVAL_MIN,
     DOMAIN,
 )
@@ -34,6 +36,9 @@ class WscShifterCoordinator(DataUpdateCoordinator[ScheduleSnapshot]):
         default_dir = hass.config.path(DEFAULT_BACKUP_SUBDIR)
         self.backup_dir: str = cfg.get(CONF_BACKUP_DIR) or default_dir
         self.cloud_url: str = cfg.get(CONF_CLOUD_URL, "")
+        self.day_reset_schedule: str = cfg.get(
+            CONF_DAY_RESET_SCHEDULE, DEFAULT_DAY_RESET_SCHEDULE
+        )
         self.commute_before = timedelta(
             minutes=int(cfg.get(CONF_COMMUTE_BEFORE_MIN, DEFAULT_COMMUTE_BEFORE_MIN))
         )
@@ -44,6 +49,7 @@ class WscShifterCoordinator(DataUpdateCoordinator[ScheduleSnapshot]):
             backup_dir=self.backup_dir,
             cloud_url=self.cloud_url,
             tz_name=hass.config.time_zone or "America/Chicago",
+            day_reset_schedule=self.day_reset_schedule,
         )
         super().__init__(
             hass,
