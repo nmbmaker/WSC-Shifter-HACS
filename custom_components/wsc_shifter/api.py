@@ -1,33 +1,142 @@
-"""Standalone SQLite & Google Drive Bridge client for LRHSoft Work Shift Calendar."""
+"""Standalone SQLite, Cloud Sync & Overtime Pay Engine for LRHSoft Work Shift Calendar."""
 from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import aiohttp
 
-from .const import MAX_RETAINED_BACKUPS
+from .const import DEFAULT_DAY_RESET_SCHEDULE, MAX_RETAINED_BACKUPS
 
-NON_WORK_CODES = {
-    "VDAT", "FLOH", "FLOATING HOLIDAY", "PAYDAY", "$$$",
-    "HOFF", "PCL", "SCK", "SICK DAY", "FT", "FIELD TRIP",
-}
+# Anchor: Payday 11/25 (Thanksgiving early payout for Fri 11/27) covered 2026-11-01 to 2026-11-14
+PAY_PERIOD_ANCHOR = date(2026, 11, 1)
+
+PTO_PAID_CODES = {"VDAT", "FLOH", "FLOATING HOLIDAY"}
+COMPANY_BUS_CODES = {"CB", "COMPANY BUSINESS"}
+FIELD_TRIP_CODES = {"FT", "FIELD TRIP"}
+SICK_CODES = {"SCK", "SICK DAY"}
+MARKER_ONLY_CODES = {"PAYDAY", "$$$", "HOFF", "PCL"}
 OVERTIME_ADDON_CODES = {"4OVER", "4-OVER"}
+
+NON_DUTY_CODES = (
+    PTO_PAID_CODES | FIELD_TRIP_CODES | SICK_CODES | MARKER_ONLY_CODES
+)
+
+_TIME_SPAN_RE = re.compile(r"(\d{1,2}:\d{2})\s*[-–to]+\s*(\d{1,2}:\d{2})", re.IGNORECASE)
+_DEP_TIME_RE = re.compile(r"(?:dep\w*\s*)?(\d{1,2}:\d{2})", re.IGNORECASE)
+_ARR_TIME_RE = re.compile(r"(?:arr\w*\s*)?(\d{1,2}:\d{2})", re.IGNORECASE)
+_SICK_HRS_RE = re.compile(r"\b(10|8|0)(?:\.0)?\s*(?:h|hr|hrs|hours)?\b", re.IGNORECASE)
+_NOTE_RESET_RE = re.compile(r"\bRESET\s*[=:]?\s*(\d{1,2}:\d{2})\b", re.IGNORECASE)
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    """Return nth weekday of month (0=Mon .. 6=Sun)."""
+    first = date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + 7 * (n - 1))
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> date:
+    """Return last weekday of month."""
+    if month == 12:
+        nxt = date(year + 1, 1, 1)
+    else:
+        nxt = date(year, month + 1, 1)
+    last = nxt - timedelta(days=1)
+    offset = (last.weekday() - weekday) % 7
+    return last - timedelta(days=offset)
+
+
+def united_contract_holidays(year: int) -> set[date]:
+    """Standard United Tech Ops / IBT contract holidays (1.5x worked)."""
+    thanksgiving = _nth_weekday(year, 11, 3, 4)
+    return {
+        date(year, 1, 1),                      # New Year's Day
+        _nth_weekday(year, 1, 0, 3),           # MLK Jr. Day (3rd Mon Jan)
+        _last_weekday(year, 5, 0),             # Memorial Day (Last Mon May)
+        date(year, 7, 4),                      # Independence Day
+        _nth_weekday(year, 9, 0, 1),           # Labor Day (1st Mon Sep)
+        thanksgiving,                          # Thanksgiving Day
+        thanksgiving + timedelta(days=1),      # Day after Thanksgiving
+        date(year, 12, 25),                    # Christmas Day
+    }
+
+
+def get_pay_period_bounds(target: date) -> tuple[date, date, date]:
+    """Return (period_start_sun, period_end_sat, regular_friday_payday) for any date."""
+    delta_days = (target - PAY_PERIOD_ANCHOR).days
+    period_idx = delta_days // 14
+    start = PAY_PERIOD_ANCHOR + timedelta(days=period_idx * 14)
+    end = start + timedelta(days=13)
+    payday = end + timedelta(days=13)
+    return start, end, payday
 
 
 def _parse_hhmm(val: Any) -> time | None:
     if not val or not isinstance(val, str) or ":" not in val:
         return None
     try:
-        h, m = val.strip().split(":", 1)
+        s = val.strip()
+        if len(s) == 4 and s.isdigit():
+            return time(int(s[:2]), int(s[2:]))
+        h, m = s.split(":", 1)
         return time(int(h), int(m))
     except ValueError:
         return None
+
+
+def parse_day_reset_schedule(raw: str | None) -> list[tuple[date, time]]:
+    """Parse 'YYYY-MM-DD=HH:MM, ...' into sorted effective-date rules."""
+    rules: list[tuple[date, time]] = []
+    if raw:
+        for chunk in re.split(r"[,;\n]+", raw):
+            part = chunk.strip()
+            if not part:
+                continue
+            if "=" in part:
+                d_str, t_str = part.split("=", 1)
+                try:
+                    eff_date = date.fromisoformat(d_str.strip())
+                    rst_time = _parse_hhmm(t_str.strip())
+                    if rst_time is not None:
+                        rules.append((eff_date, rst_time))
+                except ValueError:
+                    continue
+            else:
+                rst_time = _parse_hhmm(part)
+                if rst_time is not None:
+                    rules.append((date(1970, 1, 1), rst_time))
+
+    if not rules:
+        rules.append((date(1970, 1, 1), time(21, 0)))
+
+    rules.sort(key=lambda x: x[0])
+    return rules
+
+
+def resolve_reset_time(target_day: date, rules: list[tuple[date, time]]) -> time:
+    """Return the active day-reset time on target_day."""
+    active = rules[0][1]
+    for eff_date, rst_time in rules:
+        if target_day >= eff_date:
+            active = rst_time
+        else:
+            break
+    return active
+
+
+def compute_workday_bucket(start_dt: datetime, reset_t: time) -> datetime:
+    """Return the exact 24h workday-reset boundary timestamp that owns start_dt."""
+    candidate = datetime.combine(start_dt.date(), reset_t, tzinfo=start_dt.tzinfo)
+    if start_dt < candidate:
+        candidate -= timedelta(days=1)
+    return candidate
 
 
 def _parse_duration_hours(val: Any) -> float:
@@ -48,16 +157,36 @@ def _parse_duration_hours(val: Any) -> float:
         return 0.0
 
 
+def _note_has_token(notes: str | None, tokens: set[str]) -> bool:
+    if not notes:
+        return False
+    words = {w.upper() for w in re.split(r"[^A-Za-z0-9]+", notes) if w}
+    return bool(words & tokens)
+
+
+def _parse_sick_hours(notes: str | None, fallback_dur: float) -> float:
+    """Extract 10h or 8h sick credit from day notes (or default to 10h unless unpaid)."""
+    if _note_has_token(notes, {"UNPAID", "NOPAY"}):
+        return 0.0
+    if notes:
+        m = _SICK_HRS_RE.search(notes)
+        if m:
+            return float(m.group(1))
+    if fallback_dur > 0:
+        return fallback_dur
+    return 10.0
+
+
 def _classify_area(name: str, abbr: str) -> str:
     code = abbr.strip().upper()
     title = name.strip().upper()
-    if code in {"1H", "2H", "3H"} or title.endswith("H"):
+    if code in {"1H", "2H", "3H"} or title.endswith("H") or "HANGAR" in title:
         return "Hangar"
-    if code in {"1T", "2T", "3T"} or title.endswith("T"):
+    if code in {"1T", "2T", "3T"} or title.endswith("T") or "TERMINAL" in title:
         return "Terminal"
-    if "CLASS" in title or "PRAC" in code or "TEAM" in title:
+    if "CLASS" in title or "PRAC" in code or "TEAM" in title or "TRAIN" in title:
         return "Training"
-    if code == "CB" or "COMPANY BUSINESS" in title:
+    if code in COMPANY_BUS_CODES or title in COMPANY_BUS_CODES:
         return "Company Business"
     return "ORD"
 
@@ -73,6 +202,9 @@ class ShiftType:
     manual_calc: bool
     color_hex: str
     is_work: bool
+    is_pto_paid: bool
+    is_field_trip: bool
+    is_sick: bool
     is_overtime_addon: bool
     area: str
 
@@ -87,9 +219,46 @@ class ScheduledItem:
     end_dt: datetime | None
     effective_end_dt: datetime | None
     duration_hours: float
-    overtime_hours: float
+    worked_hours: float = 0.0
+    paid_hours: float = 0.0
+    overtime_hours: float = 0.0
+    straight_1x_hours: float = 0.0
+    holiday_1_5x_hours: float = 0.0
+    ot_1_5x_hours: float = 0.0
+    ft_1_75x_hours: float = 0.0
+    dt_2x_hours: float = 0.0
+    pto_paid_hours: float = 0.0
+    pay_rule: str = "Unpaid"
+    active_reset_time: str = "21:00"
     notes: str | None = None
     has_4_over: bool = False
+
+
+@dataclass
+class HoursSummary:
+    worked_hours: float = 0.0
+    paid_hours: float = 0.0
+    straight_1x_hours: float = 0.0
+    holiday_1_5x_hours: float = 0.0
+    ot_1_5x_hours: float = 0.0
+    ft_1_75x_hours: float = 0.0
+    dt_2x_hours: float = 0.0
+    pto_paid_hours: float = 0.0
+    shifts_count: int = 0
+
+    def as_attributes(self) -> dict[str, Any]:
+        return {
+            "worked_hours": round(self.worked_hours, 2),
+            "paid_hours": round(self.paid_hours, 2),
+            "bonus_premium_hours": round(self.paid_hours - self.worked_hours, 2),
+            "straight_1x_hours": round(self.straight_1x_hours, 2),
+            "holiday_1_5x_hours": round(self.holiday_1_5x_hours, 2),
+            "overtime_1_5x_hours": round(self.ot_1_5x_hours, 2),
+            "field_trip_1_75x_hours": round(self.ft_1_75x_hours, 2),
+            "double_time_2x_hours": round(self.dt_2x_hours, 2),
+            "pto_paid_hours": round(self.pto_paid_hours, 2),
+            "shifts_worked": self.shifts_count,
+        }
 
 
 @dataclass
@@ -97,26 +266,45 @@ class ScheduleSnapshot:
     calendar_name: str
     source_file: str
     file_mtime: datetime
+    active_day_reset: str = "21:00"
     items: list[ScheduledItem] = field(default_factory=list)
+
+    def summarize_range(self, start_day: date, end_day: date) -> HoursSummary:
+        tot = HoursSummary()
+        for i in self.items:
+            if not (start_day <= i.day <= end_day):
+                continue
+            tot.worked_hours += i.worked_hours
+            tot.paid_hours += i.paid_hours
+            tot.straight_1x_hours += i.straight_1x_hours
+            tot.holiday_1_5x_hours += i.holiday_1_5x_hours
+            tot.ot_1_5x_hours += i.ot_1_5x_hours
+            tot.ft_1_75x_hours += i.ft_1_75x_hours
+            tot.dt_2x_hours += i.dt_2x_hours
+            tot.pto_paid_hours += i.pto_paid_hours
+            if i.worked_hours > 0 and not i.shift.is_field_trip:
+                tot.shifts_count += 1
+        return tot
 
 
 class WscShifterClient:
-    """Syncs and parses LRHSoft Work Shift Calendar SQLite backups."""
+    """Syncs and parses LRHSoft Work Shift Calendar SQLite backups with United OT rules."""
 
     def __init__(
         self,
         backup_dir: str | Path,
         cloud_url: str | None = None,
         tz_name: str = "America/Chicago",
+        day_reset_schedule: str = DEFAULT_DAY_RESET_SCHEDULE,
     ) -> None:
         self.backup_dir = Path(backup_dir)
         self.cloud_url = (cloud_url or "").strip()
         self.tz = ZoneInfo(tz_name)
+        self.base_reset_rules = parse_day_reset_schedule(day_reset_schedule)
 
     async def async_fetch_cloud_payload(
         self, session: aiohttp.ClientSession
     ) -> tuple[str, bytes] | None:
-        """Download newest backup bytes from Google Apps Script Web App."""
         if not self.cloud_url:
             return None
         async with session.get(
@@ -141,7 +329,6 @@ class WscShifterClient:
         return filename, raw_bytes
 
     def save_and_prune_backup(self, filename: str, raw_bytes: bytes) -> Path:
-        """Blocking disk write + old backup cleanup (run in executor)."""
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         safe_name = Path(filename).name
         target = self.backup_dir / safe_name
@@ -162,7 +349,6 @@ class WscShifterClient:
         return target
 
     def find_latest_backup(self) -> Path:
-        """Locate the newest WSC_backup_* SQLite file on disk."""
         if self.backup_dir.is_file():
             return self.backup_dir
         if not self.backup_dir.exists():
@@ -180,8 +366,219 @@ class WscShifterClient:
         candidates.sort(key=lambda x: (x.name, x.stat().st_mtime), reverse=True)
         return candidates[0]
 
+    def _build_merged_reset_rules(
+        self, items: list[ScheduledItem]
+    ) -> list[tuple[date, time]]:
+        """Merge configured YYYY-MM-DD=HH:MM rules with inline 'RESET HH:MM' day notes."""
+        rule_map: dict[date, time] = dict(self.base_reset_rules)
+        for item in items:
+            if item.notes:
+                m = _NOTE_RESET_RE.search(item.notes)
+                if m:
+                    t_parsed = _parse_hhmm(m.group(1))
+                    if t_parsed is not None:
+                        rule_map[item.day] = t_parsed
+        return sorted(rule_map.items(), key=lambda x: x[0])
+
+    def _apply_field_trip_math(self, items: list[ScheduledItem]) -> None:
+        """Compute 1.75x portal-to-portal (-2h dep to +1h arr) across consecutive FT days."""
+        ft_items = [i for i in items if i.shift.is_field_trip]
+        if not ft_items:
+            return
+
+        groups: list[list[ScheduledItem]] = []
+        for item in ft_items:
+            if groups and (item.day - groups[-1][-1].day).days == 1:
+                groups[-1].append(item)
+            else:
+                groups.append([item])
+
+        for grp in groups:
+            first, last = grp[0], grp[-1]
+            dep_t: time | None = None
+            arr_t: time | None = None
+
+            if len(grp) == 1:
+                m = _TIME_SPAN_RE.search(first.notes or "")
+                if m:
+                    dep_t = _parse_hhmm(m.group(1))
+                    arr_t = _parse_hhmm(m.group(2))
+            else:
+                m_dep = _DEP_TIME_RE.search(first.notes or "")
+                m_arr = _ARR_TIME_RE.search(last.notes or "")
+                if m_dep:
+                    dep_t = _parse_hhmm(m_dep.group(1))
+                if m_arr:
+                    arr_t = _parse_hhmm(m_arr.group(1))
+
+            if dep_t and arr_t:
+                pay_start = datetime.combine(first.day, dep_t, tzinfo=self.tz) - timedelta(hours=2)
+                pay_end = datetime.combine(last.day, arr_t, tzinfo=self.tz) + timedelta(hours=1)
+                if pay_end <= pay_start:
+                    pay_end += timedelta(days=1)
+
+                for idx, g_item in enumerate(grp):
+                    win_start = (
+                        pay_start
+                        if idx == 0
+                        else datetime.combine(g_item.day, time(0, 0), tzinfo=self.tz)
+                    )
+                    win_end = (
+                        pay_end
+                        if idx == len(grp) - 1
+                        else datetime.combine(
+                            g_item.day + timedelta(days=1), time(0, 0), tzinfo=self.tz
+                        )
+                    )
+                    hrs = max(0.0, (win_end - win_start).total_seconds() / 3600.0)
+                    g_item.worked_hours = round(hrs, 2)
+                    g_item.ft_1_75x_hours = round(hrs, 2)
+                    g_item.paid_hours = round(hrs * 1.75, 2)
+                    g_item.overtime_hours = round(hrs, 2)
+                    g_item.pay_rule = "Field Trip (1.75x)"
+            else:
+                for g_item in grp:
+                    hrs = g_item.duration_hours or 10.0
+                    g_item.worked_hours = round(hrs, 2)
+                    g_item.ft_1_75x_hours = round(hrs, 2)
+                    g_item.paid_hours = round(hrs * 1.75, 2)
+                    g_item.overtime_hours = round(hrs, 2)
+                    g_item.pay_rule = "Field Trip Est. (1.75x)"
+
+    def _apply_overtime_state_machine(
+        self, items: list[ScheduledItem], reset_rules: list[tuple[date, time]]
+    ) -> None:
+        """Apply United Tech Ops 1x / 1.5x / 2x rules using date-effective 24h day resets."""
+        holiday_cache: dict[int, set[date]] = {}
+        rdo_ot_workdays_in_off_block = 0
+        last_rdo_bucket: datetime | None = None
+
+        # Track cumulative worked hours inside the current 24h reset bucket
+        current_bucket: datetime | None = None
+        bucket_prior_worked: float = 0.0
+
+        for item in items:
+            rst_t = resolve_reset_time(item.day, reset_rules)
+            item.active_reset_time = rst_t.strftime("%H:%M")
+
+            if item.shift.is_field_trip:
+                continue
+
+            # 1. Paid PTO / Holidays Off (VDAT, FloH) -> 0h Worked, 1.0x Paid
+            if item.shift.is_pto_paid:
+                rdo_ot_workdays_in_off_block = 0
+                last_rdo_bucket = None
+                hrs = item.duration_hours or 10.0
+                item.worked_hours = 0.0
+                item.pto_paid_hours = hrs
+                item.paid_hours = hrs
+                item.pay_rule = f"PTO ({item.shift.abbr} 1.0x)"
+                continue
+
+            # 2. Sick Day -> Replaces scheduled shift; reads '10' or '8' from note
+            if item.shift.is_sick:
+                rdo_ot_workdays_in_off_block = 0
+                last_rdo_bucket = None
+                hrs = _parse_sick_hours(item.notes, item.duration_hours)
+                item.worked_hours = 0.0
+                item.duration_hours = hrs
+                item.pto_paid_hours = hrs
+                item.paid_hours = hrs
+                item.pay_rule = f"Sick ({hrs:g}h @ 1.0x)" if hrs > 0 else "Sick (Unpaid)"
+                continue
+
+            if not item.is_work:
+                continue
+
+            # 3. Company Business -> Paid & Worked at 1.0x
+            if (
+                item.shift.abbr.upper() in COMPANY_BUS_CODES
+                or item.shift.name.upper() in COMPANY_BUS_CODES
+            ):
+                rdo_ot_workdays_in_off_block = 0
+                last_rdo_bucket = None
+                hrs = item.duration_hours or 10.0
+                item.worked_hours = hrs
+                item.straight_1x_hours = hrs
+                item.paid_hours = hrs
+                item.pay_rule = "Company Business (1.0x)"
+                continue
+
+            # 4. Physical Shift: Compute exact 24h workday bucket from active reset time
+            ref_dt = item.start_dt or datetime.combine(item.day, rst_t, tzinfo=self.tz)
+            bucket = compute_workday_bucket(ref_dt, rst_t)
+            if bucket != current_bucket:
+                current_bucket = bucket
+                bucket_prior_worked = 0.0
+
+            is_ot_note = _note_has_token(item.notes, {"OT", "OVERTIME", "RDO"})
+            is_dt_force = _note_has_token(item.notes, {"2X", "DT2X", "DOUBLETIME"})
+            is_day_trade = _note_has_token(item.notes, {"DT", "TRADE", "DAYTRADE", "SWAP"})
+            yr = item.day.year
+            if yr not in holiday_cache:
+                holiday_cache[yr] = united_contract_holidays(yr)
+            is_holiday = (item.day in holiday_cache[yr]) or _note_has_token(
+                item.notes, {"HOL", "HOLIDAY"}
+            )
+
+            total_worked = item.duration_hours
+            base_shift_hrs = item.shift.duration_hours or 10.0
+            item.worked_hours = round(total_worked, 2)
+
+            start_cum = bucket_prior_worked
+            end_cum = bucket_prior_worked + total_worked
+            bucket_prior_worked = end_cum
+
+            if is_ot_note and not is_day_trade:
+                if last_rdo_bucket != bucket:
+                    rdo_ot_workdays_in_off_block += 1
+                    last_rdo_bucket = bucket
+
+                if rdo_ot_workdays_in_off_block >= 2 or is_dt_force:
+                    # 2nd+ workday after day-reset on RDOs -> 2.0x Double Time entire shift
+                    item.dt_2x_hours = round(total_worked, 2)
+                    item.overtime_hours = round(total_worked, 2)
+                    item.paid_hours = round(total_worked * 2.0, 2)
+                    item.pay_rule = "RDO OT #2+ (2.0x)"
+                else:
+                    # 1st workday on RDO -> 1.5x up to 12 cumulative worked hrs in bucket, 2.0x beyond 12h
+                    hrs_15 = max(0.0, min(end_cum, 12.0) - start_cum)
+                    hrs_20 = max(0.0, end_cum - max(start_cum, 12.0))
+                    item.ot_1_5x_hours = round(hrs_15, 2)
+                    item.dt_2x_hours = round(hrs_20, 2)
+                    item.overtime_hours = round(total_worked, 2)
+                    item.paid_hours = round(hrs_15 * 1.5 + hrs_20 * 2.0, 2)
+                    item.pay_rule = "RDO OT #1 (1.5x / 2.0x >12h)"
+            else:
+                if not is_day_trade:
+                    rdo_ot_workdays_in_off_block = 0
+                    last_rdo_bucket = None
+
+                reg_cap = base_shift_hrs if start_cum == 0.0 else 0.0
+                reg_hrs = max(0.0, min(end_cum, reg_cap) - start_cum)
+                ot_start = max(start_cum, reg_cap)
+                hrs_15 = max(0.0, min(end_cum, 12.0) - ot_start) if ot_start < 12.0 else 0.0
+                hrs_20 = max(0.0, end_cum - max(ot_start, 12.0))
+
+                if is_holiday:
+                    item.holiday_1_5x_hours = round(reg_hrs, 2)
+                    reg_paid = reg_hrs * 1.5
+                    rule_prefix = "Holiday (1.5x)"
+                else:
+                    item.straight_1x_hours = round(reg_hrs, 2)
+                    reg_paid = reg_hrs * 1.0
+                    rule_prefix = "Day-Trade (1.0x)" if is_day_trade else "Regular (1.0x)"
+
+                item.ot_1_5x_hours = round(hrs_15, 2)
+                item.dt_2x_hours = round(hrs_20, 2)
+                item.overtime_hours = round(hrs_15 + hrs_20, 2)
+                item.paid_hours = round(reg_paid + hrs_15 * 1.5 + hrs_20 * 2.0, 2)
+                item.pay_rule = (
+                    f"{rule_prefix} + OT" if (hrs_15 + hrs_20) > 0 else rule_prefix
+                )
+
     def load_snapshot(self) -> ScheduleSnapshot:
-        """Parse shift types and calendar days from SQLite."""
+        """Parse shift types, calendar days, and full overtime pay math from SQLite."""
         db_path = self.find_latest_backup()
         mtime = datetime.fromtimestamp(db_path.stat().st_mtime, tz=self.tz)
 
@@ -210,11 +607,14 @@ class WscShifterClient:
 
                 upper_keys = {name.upper(), abbr.upper()}
                 is_ot_addon = bool(upper_keys & OVERTIME_ADDON_CODES)
-                is_non_work = bool(upper_keys & NON_WORK_CODES)
+                is_pto_paid = bool(upper_keys & PTO_PAID_CODES)
+                is_ft = bool(upper_keys & FIELD_TRIP_CODES)
+                is_sick = bool(upper_keys & SICK_CODES)
+                is_non_duty = bool(upper_keys & NON_DUTY_CODES)
 
                 has_span = st is not None and et is not None and st != et
-                is_cb = "COMPANY BUSINESS" in name.upper() or abbr.upper() == "CB"
-                is_work = (not is_non_work) and (not is_ot_addon) and (has_span or is_cb)
+                is_cb = bool(upper_keys & COMPANY_BUS_CODES)
+                is_work = (not is_non_duty) and (not is_ot_addon) and (has_span or is_cb)
 
                 if dur == 0.0 and has_span and st and et:
                     dt0 = datetime.combine(date(2026, 1, 1), st)
@@ -233,13 +633,16 @@ class WscShifterClient:
                     manual_calc=manual,
                     color_hex=color_hex,
                     is_work=is_work,
+                    is_pto_paid=is_pto_paid,
+                    is_field_trip=is_ft,
+                    is_sick=is_sick,
                     is_overtime_addon=is_ot_addon,
                     area=_classify_area(name, abbr) if is_work else "None",
                 )
 
             items: list[ScheduledItem] = []
             for r in cur.execute(
-                """SELECT fecha, turno1, turno2, notas, horasExtraT1, horasExtraT2
+                """SELECT fecha, turno1, turno2, notas, horasExtraT1, horasExtraT2, salidaAnticipadaT1
                    FROM dias ORDER BY fecha"""
             ):
                 raw_date = int(r[0])
@@ -255,10 +658,12 @@ class WscShifterClient:
                 if not t_ids:
                     continue
 
-                notes = r[3] if r[3] else None
+                notes = r[3].strip() if isinstance(r[3], str) and r[3].strip() else None
                 extra_ot = _parse_duration_hours(r[4]) + _parse_duration_hours(r[5])
-                day_shifts = [shifts[tid] for tid in t_ids]
+                early_out_min = _parse_duration_hours(r[6])
+                early_out_hrs = early_out_min / 60.0 if early_out_min > 12 else early_out_min
 
+                day_shifts = [shifts[tid] for tid in t_ids]
                 ot_addons = [s for s in day_shifts if s.is_overtime_addon]
                 work_shifts = [s for s in day_shifts if s.is_work]
                 addon_hours = sum(s.duration_hours for s in ot_addons)
@@ -280,10 +685,11 @@ class WscShifterClient:
                         )
                         en_dt = datetime.combine(end_day, s.end_time, tzinfo=self.tz)
                         has_4 = bool(ot_addons) and s == work_shifts[0]
-                        eff_end = en_dt + timedelta(hours=addon_hours) if has_4 else en_dt
-                        ot_total = (extra_ot if idx == 0 else 0.0) + (
-                            addon_hours if has_4 else 0.0
+                        holdover_hrs = (addon_hours if has_4 else 0.0) + (
+                            extra_ot if idx == 0 else 0.0
                         )
+                        eff_end = en_dt + timedelta(hours=holdover_hrs - early_out_hrs)
+                        tot_dur = max(0.0, s.duration_hours + holdover_hrs - early_out_hrs)
                         items.append(
                             ScheduledItem(
                                 day=d_obj,
@@ -293,8 +699,7 @@ class WscShifterClient:
                                 start_dt=st_dt,
                                 end_dt=en_dt,
                                 effective_end_dt=eff_end,
-                                duration_hours=s.duration_hours + (addon_hours if has_4 else 0.0),
-                                overtime_hours=ot_total,
+                                duration_hours=tot_dur,
                                 notes=notes,
                                 has_4_over=has_4,
                             )
@@ -304,26 +709,32 @@ class WscShifterClient:
                         en_dt = datetime.combine(
                             d_obj + timedelta(days=1), time(0, 0), tzinfo=self.tz
                         )
+                        standalone_ot = s.is_overtime_addon and not work_shifts
                         items.append(
                             ScheduledItem(
                                 day=d_obj,
                                 shift=s,
-                                is_work=s.is_work,
+                                is_work=s.is_work or standalone_ot,
                                 all_day=True,
                                 start_dt=st_dt,
                                 end_dt=en_dt,
                                 effective_end_dt=en_dt if s.is_work else None,
-                                duration_hours=s.duration_hours,
-                                overtime_hours=s.duration_hours if s.is_overtime_addon else 0.0,
-                                notes=notes,
+                                duration_hours=s.duration_hours + (extra_ot if idx == 0 else 0.0),
+                                notes=("OT " + (notes or "")).strip() if standalone_ot else notes,
                             )
                         )
         finally:
             conn.close()
 
+        merged_rules = self._build_merged_reset_rules(items)
+        self._apply_field_trip_math(items)
+        self._apply_overtime_state_machine(items, merged_rules)
+        today_reset = resolve_reset_time(datetime.now(self.tz).date(), merged_rules)
+
         return ScheduleSnapshot(
             calendar_name=cal_name,
             source_file=db_path.name,
             file_mtime=mtime,
+            active_day_reset=today_reset.strftime("%H:%M"),
             items=items,
         )
