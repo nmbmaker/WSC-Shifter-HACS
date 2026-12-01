@@ -8,7 +8,8 @@
           "cloud_url": "Google Drive Cloud Bridge URL",
           "backup_dir": "Local Cache Folder",
           "commute_before_minutes": "Pre-Shift Commute Buffer (minutes)",
-          "commute_after_minutes": "Post-Shift Buffer (minutes)"
+          "commute_after_minutes": "Post-Shift Buffer (minutes)",
+          "day_reset_schedule": "Day Reset Schedule (YYYY-MM-DD=HH:MM, comma-separated)"
         }
       }
     },
@@ -23,11 +24,13 @@
     "step": {
       "init": {
         "title": "Work Shift Calendar Options",
+        "description": "Add new bid shift day-reset times with effective dates (e.g., 2024-01-01=21:00, 2027-02-01=06:00) so past pay periods stay untouched.",
         "data": {
           "cloud_url": "Google Drive Cloud Bridge URL",
           "backup_dir": "Local Cache Folder",
           "commute_before_minutes": "Pre-Shift Commute Buffer (minutes)",
-          "commute_after_minutes": "Post-Shift Buffer (minutes)"
+          "commute_after_minutes": "Post-Shift Buffer (minutes)",
+          "day_reset_schedule": "Day Reset Schedule (YYYY-MM-DD=HH:MM, comma-separated)"
         }
       }
     }
