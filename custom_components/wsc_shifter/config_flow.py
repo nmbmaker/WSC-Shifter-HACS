@@ -19,9 +19,11 @@ from .const import (
     CONF_CLOUD_URL,
     CONF_COMMUTE_AFTER_MIN,
     CONF_COMMUTE_BEFORE_MIN,
+    CONF_DAY_RESET_SCHEDULE,
     DEFAULT_BACKUP_SUBDIR,
     DEFAULT_COMMUTE_AFTER_MIN,
     DEFAULT_COMMUTE_BEFORE_MIN,
+    DEFAULT_DAY_RESET_SCHEDULE,
     DOMAIN,
 )
 
@@ -40,10 +42,14 @@ class WscShifterConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             backup_dir = user_input.get(CONF_BACKUP_DIR) or default_dir
             cloud_url = user_input.get(CONF_CLOUD_URL, "").strip()
+            reset_sched = user_input.get(
+                CONF_DAY_RESET_SCHEDULE, DEFAULT_DAY_RESET_SCHEDULE
+            )
             client = WscShifterClient(
                 backup_dir=backup_dir,
                 cloud_url=cloud_url,
                 tz_name=self.hass.config.time_zone or "America/Chicago",
+                day_reset_schedule=reset_sched,
             )
             try:
                 if cloud_url:
@@ -70,6 +76,9 @@ class WscShifterConfigFlow(ConfigFlow, domain=DOMAIN):
                 vol.Required(CONF_BACKUP_DIR, default=default_dir): str,
                 vol.Required(CONF_COMMUTE_BEFORE_MIN, default=DEFAULT_COMMUTE_BEFORE_MIN): int,
                 vol.Required(CONF_COMMUTE_AFTER_MIN, default=DEFAULT_COMMUTE_AFTER_MIN): int,
+                vol.Required(
+                    CONF_DAY_RESET_SCHEDULE, default=DEFAULT_DAY_RESET_SCHEDULE
+                ): str,
             }
         )
         return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
@@ -81,7 +90,7 @@ class WscShifterConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class WscShifterOptionsFlow(OptionsFlow):
-    """Edit Cloud Bridge URL, backup folder, and commute buffers."""
+    """Edit Cloud Bridge URL, backup folder, commute buffers, and day-reset schedule."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -105,6 +114,10 @@ class WscShifterOptionsFlow(OptionsFlow):
                     CONF_COMMUTE_AFTER_MIN,
                     default=cfg.get(CONF_COMMUTE_AFTER_MIN, DEFAULT_COMMUTE_AFTER_MIN),
                 ): int,
+                vol.Required(
+                    CONF_DAY_RESET_SCHEDULE,
+                    default=cfg.get(CONF_DAY_RESET_SCHEDULE, DEFAULT_DAY_RESET_SCHEDULE),
+                ): str,
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema)
