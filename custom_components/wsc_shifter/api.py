@@ -51,13 +51,16 @@ def _format_hhmm_total(hours_val: float) -> str:
 
 
 def extract_backup_date(filename: str) -> date | None:
-    """Extract YYYY-MM-DD from WSC_backup_<Name>_YYYYMMDD_HHMMSS.db if present."""
+    """Extract date from WSC_backup_<Name>_YYYYMMDD_HHMMSS.db (0-indexed month: 00=Jan, 11=Dec)."""
     m = _BACKUP_DATE_RE.search(filename)
     if not m:
         return None
     raw = m.group(1)
+    yr, m0, dy = int(raw[:4]), int(raw[4:6]), int(raw[6:8])
+    if not (0 <= m0 <= 11):
+        return None
     try:
-        return date(int(raw[:4]), int(raw[4:6]), int(raw[6:8]))
+        return date(yr, m0 + 1, dy)
     except ValueError:
         return None
 
@@ -475,8 +478,6 @@ class WscShifterClient:
 
             sched_base_hours = 0.0
             unpaid_absence_hours = 0.0
-
-            # Track seen workdays so a second shift on the same day doesn't inflate base schedule
             seen_work_days: set[date] = set()
 
             for i in wk_items:
