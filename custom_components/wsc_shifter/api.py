@@ -21,10 +21,12 @@ PTO_PAID_CODES = {"VDAT", "FLOH", "FLOATING HOLIDAY"}
 COMPANY_BUS_CODES = {"CB", "COMPANY BUSINESS"}
 FIELD_TRIP_CODES = {"FT", "FIELD TRIP"}
 SICK_CODES = {"SCK", "SICK DAY"}
-MARKER_ONLY_CODES = {"PAYDAY", "$$$", "HOFF", "PCL"}
+UNPAID_LEAVE_CODES = {"HOFF", "PCL"}
+MARKER_ONLY_CODES = {"PAYDAY", "$$$"} | UNPAID_LEAVE_CODES
 OVERTIME_ADDON_CODES = {"4OVER", "4-OVER"}
 NO_LUNCH_TOKENS = {"NL", "NOLUNCH"}
 DAY_TRADE_TOKENS = {"DT", "TRADE", "DAYTRADE", "SWAP"}
+OT_NOTE_TOKENS = {"OT", "OVERTIME", "RDO"}
 
 NON_DUTY_CODES = (
     PTO_PAID_CODES | FIELD_TRIP_CODES | SICK_CODES | MARKER_ONLY_CODES
@@ -58,6 +60,12 @@ def extract_backup_date(filename: str) -> date | None:
         return date(int(raw[:4]), int(raw[4:6]), int(raw[6:8]))
     except ValueError:
         return None
+
+
+def _sunday_of_week(d: date) -> date:
+    """Return the Sunday starting the Sun-Sat week containing d."""
+    days_since_sunday = (d.weekday() + 1) % 7
+    return d - timedelta(days=days_since_sunday)
 
 
 def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
@@ -276,12 +284,14 @@ class ScheduledItem:
     dt_2x_hours: float = 0.0
     pto_paid_hours: float = 0.0
     jc_hours: float = 0.0
+    class_guarantee_hours: float = 0.0
     pay_rule: str = "Unpaid"
     active_reset_time: str = "21:00"
     notes: str | None = None
     has_4_over: bool = False
     has_no_lunch: bool = False
     has_jc: bool = False
+    is_day_trade: bool = False
     was_overlap_trimmed: bool = False
 
 
@@ -296,6 +306,7 @@ class HoursSummary:
     dt_2x_hours: float = 0.0
     pto_paid_hours: float = 0.0
     jc_hours: float = 0.0
+    class_guarantee_hours: float = 0.0
     shifts_count: int = 0
 
     def as_attributes(self) -> dict[str, Any]:
@@ -311,6 +322,7 @@ class HoursSummary:
             "field_trip_1_75x_hours": round(self.ft_1_75x_hours, 2),
             "double_time_2x_hours": round(self.dt_2x_hours, 2),
             "job_continuation_hours": round(self.jc_hours, 2),
+            "class_guarantee_hours": round(self.class_guarantee_hours, 2),
             "pto_paid_hours": round(self.pto_paid_hours, 2),
             "shifts_worked": self.shifts_count,
         }
@@ -338,6 +350,7 @@ class ScheduleSnapshot:
             tot.dt_2x_hours += i.dt_2x_hours
             tot.pto_paid_hours += i.pto_paid_hours
             tot.jc_hours += i.jc_hours
+            tot.class_guarantee_hours += i.class_guarantee_hours
             if i.worked_hours > 0 and not i.shift.is_field_trip:
                 tot.shifts_count += 1
         return tot
@@ -436,13 +449,82 @@ class WscShifterClient:
                         rule_map[item.day] = t_parsed
         return sorted(rule_map.items(), key=lambda x: x[0])
 
+    def _apply_training_week_40h_guarantee(self, items: list[ScheduledItem]) -> None:
+        """Pre-adjust Class/Training shifts evenly so any Sun-Sat training week hits 40h base.
+
+        Runs BEFORE overlap resolution, JC punches, and OT state machine so each Class
+        day's base_scheduled_hours, duration_hours, and effective_end_dt reflect the
+        backend time adjustment—meaning OT and JC only begin AFTER the adjusted backend time!
+        """
+        weeks: dict[date, list[ScheduledItem]] = {}
+        for item in items:
+            sun = _sunday_of_week(item.day)
+            weeks.setdefault(sun, []).append(item)
+
+        for _, wk_items in weeks.items():
+            class_items = [
+                i
+                for i in wk_items
+                if i.is_work
+                and i.shift.area == "Training"
+                and not _note_has_token(i.notes, DAY_TRADE_TOKENS)
+                and not _note_has_token(i.notes, OT_NOTE_TOKENS)
+            ]
+            if not class_items:
+                continue
+
+            sched_base_hours = 0.0
+            unpaid_absence_hours = 0.0
+
+            # Track seen workdays so a second shift on the same day doesn't inflate base schedule
+            seen_work_days: set[date] = set()
+
+            for i in wk_items:
+                if _note_has_token(i.notes, DAY_TRADE_TOKENS) or _note_has_token(
+                    i.notes, OT_NOTE_TOKENS
+                ):
+                    continue
+
+                upper_codes = {i.shift.abbr.upper(), i.shift.name.upper()}
+
+                if i.shift.is_pto_paid:
+                    sched_base_hours += i.duration_hours or 10.0
+                elif i.shift.is_sick:
+                    s_hrs = _parse_sick_hours(i.notes, i.duration_hours)
+                    if s_hrs > 0:
+                        sched_base_hours += s_hrs
+                    else:
+                        unpaid_absence_hours += 8.0
+                elif bool(upper_codes & UNPAID_LEAVE_CODES):
+                    unpaid_absence_hours += _parse_sick_hours(i.notes, 8.0) or 8.0
+                elif i.is_work and not i.shift.is_field_trip and i.day not in seen_work_days:
+                    seen_work_days.add(i.day)
+                    sched_base_hours += i.base_scheduled_hours or i.shift.duration_hours or 8.0
+
+            weekly_target = max(0.0, 40.0 - unpaid_absence_hours)
+            shortfall = weekly_target - sched_base_hours
+            if shortfall <= 1e-6:
+                continue
+
+            per_class_adj = shortfall / len(class_items)
+            adj_delta = timedelta(hours=per_class_adj)
+
+            for c_item in class_items:
+                c_item.class_guarantee_hours += per_class_adj
+                c_item.base_scheduled_hours += per_class_adj
+                c_item.duration_hours += per_class_adj
+                if not c_item.all_day:
+                    if c_item.end_dt is not None:
+                        c_item.end_dt = c_item.end_dt + adj_delta
+                    if c_item.effective_end_dt is not None:
+                        c_item.effective_end_dt = c_item.effective_end_dt + adj_delta
+
     def _resolve_shift_overlaps(self, items: list[ScheduledItem]) -> None:
         """Trim overlapping back-to-back doubles (e.g., 3H->1H or 1H->2H).
 
         - Overtime Double: Meals are paid -> credits full remaining wall-clock span.
         - Day-Trade Double ('DT' in notes): No paid meal and no change in end time ->
-          subtracts overlap_hrs from the traded shift's paid duration (e.g., 1H 06:00-14:30
-          into 2H 13:30-22:00 overlaps 1.0h -> 8.0h + (8.0h - 1.0h) = 15.0h straight time).
+          subtracts overlap_hrs from the traded shift's paid duration.
         """
         timed_work = [
             i
@@ -487,7 +569,7 @@ class WscShifterClient:
                 prev = cur
 
     def _apply_job_continuations(self, items: list[ScheduledItem]) -> None:
-        """Apply 'JC xxxx' punch-out rules relative to scheduled shift/4-over/double end.
+        """Apply 'JC xxxx' punch-out rules relative to scheduled shift/class-adj/4-over/double end.
 
         - Clocked out <= 60 min after scheduled end: credits 1.0 physical hour.
         - Clocked out > 60 min after scheduled end: credits exact physical minutes (min / 60).
@@ -673,9 +755,11 @@ class WscShifterClient:
                 current_bucket = bucket
                 bucket_prior_worked = 0.0
 
-            is_ot_note = _note_has_token(item.notes, {"OT", "OVERTIME", "RDO"})
+            is_ot_note = _note_has_token(item.notes, OT_NOTE_TOKENS)
             is_dt_force = _note_has_token(item.notes, {"2X", "DT2X", "DOUBLETIME"})
             is_day_trade = _note_has_token(item.notes, DAY_TRADE_TOKENS)
+            item.is_day_trade = is_day_trade
+
             yr = item.day.year
             if yr not in holiday_cache:
                 holiday_cache[yr] = united_contract_holidays(yr)
@@ -694,11 +778,19 @@ class WscShifterClient:
 
             is_same_bucket_continuation = start_cum > 0.0
             jc_suffix = f" + JC ({_format_hhmm_total(item.jc_hours)})" if item.has_jc else ""
+            cls_suffix = (
+                f" (+{_format_hhmm_total(item.class_guarantee_hours)} Class Adj)"
+                if item.class_guarantee_hours > 0
+                else ""
+            )
 
-            if is_day_trade or (is_same_bucket_continuation and item.was_overlap_trimmed and not is_ot_note and item.base_scheduled_hours < (item.shift.duration_hours or 10.0)):
-                # Day-Trade (including Day-Trade Doubles):
-                # Traded shift hours are Straight Time (1.0x), or 1.5x if worked on a Holiday.
-                # Only extra holdover beyond the traded shift (4-Over / NL / JC) hits OT.
+            if is_day_trade or (
+                is_same_bucket_continuation
+                and item.was_overlap_trimmed
+                and not is_ot_note
+                and item.base_scheduled_hours < (item.shift.duration_hours or 10.0)
+            ):
+                item.is_day_trade = True
                 trade_base_hrs = min(total_worked, base_shift_hrs)
                 extra_beyond_trade = max(0.0, total_worked - trade_base_hrs)
 
@@ -781,11 +873,11 @@ class WscShifterClient:
                 if is_holiday and reg_hrs > 0:
                     item.holiday_1_5x_hours = reg_hrs
                     reg_paid = reg_hrs * 1.5
-                    rule_prefix = "Holiday (1.5x)"
+                    rule_prefix = f"Holiday (1.5x){cls_suffix}"
                 elif reg_hrs > 0:
                     item.straight_1x_hours = reg_hrs
                     reg_paid = reg_hrs * 1.0
-                    rule_prefix = "Regular (1.0x)"
+                    rule_prefix = f"Regular (1.0x){cls_suffix}"
                 else:
                     reg_paid = 0.0
                     rule_prefix = "Double Continuation"
@@ -811,7 +903,7 @@ class WscShifterClient:
                     item.pay_rule = rule_prefix
 
     def load_snapshot(self) -> ScheduleSnapshot:
-        """Parse shift types, calendar days, overlaps, JC punches, and overtime math."""
+        """Parse shift types, calendar days, class 40h guarantee, overlaps, JC, and OT math."""
         db_path = self.find_latest_backup()
         mtime = datetime.fromtimestamp(db_path.stat().st_mtime, tz=self.tz)
 
@@ -965,6 +1057,7 @@ class WscShifterClient:
             conn.close()
 
         merged_rules = self._build_merged_reset_rules(items)
+        self._apply_training_week_40h_guarantee(items)
         self._resolve_shift_overlaps(items)
         self._apply_job_continuations(items)
         self._apply_field_trip_math(items)
