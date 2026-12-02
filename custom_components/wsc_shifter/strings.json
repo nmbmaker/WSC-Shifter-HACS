@@ -1,0 +1,38 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect Work Shift Calendar (Shifter)",
+        "description": "Paste your Google Apps Script Web App URL (including ?token=...) to sync automatically from WorkShiftCalendarBackups.",
+        "data": {
+          "cloud_url": "Google Drive Cloud Bridge URL",
+          "backup_dir": "Local Cache Folder",
+          "commute_before_minutes": "Pre-Shift Commute Buffer (minutes)",
+          "commute_after_minutes": "Post-Shift Buffer (minutes)",
+          "day_reset_schedule": "Day Reset Schedule (YYYY-MM-DD=HH:MM, comma-separated)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect_or_parse": "Could not download or parse a valid WSC_backup SQLite file. Verify your Web App URL and token."
+    },
+    "abort": {
+      "already_configured": "This Work Shift Calendar is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Work Shift Calendar Options",
+        "description": "Add new bid shift day-reset times with effective dates (e.g., 2024-01-01=21:00, 2027-02-14=06:00) so historical pay periods stay untouched.",
+        "data": {
+          "cloud_url": "Google Drive Cloud Bridge URL",
+          "backup_dir": "Local Cache Folder",
+          "commute_before_minutes": "Pre-Shift Commute Buffer (minutes)",
+          "commute_after_minutes": "Post-Shift Buffer (minutes)",
+          "day_reset_schedule": "Day Reset Schedule (YYYY-MM-DD=HH:MM, comma-separated)"
+        }
+      }
+    }
+  }
+}
