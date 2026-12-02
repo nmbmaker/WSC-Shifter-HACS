@@ -24,6 +24,7 @@ SICK_CODES = {"SCK", "SICK DAY"}
 MARKER_ONLY_CODES = {"PAYDAY", "$$$", "HOFF", "PCL"}
 OVERTIME_ADDON_CODES = {"4OVER", "4-OVER"}
 NO_LUNCH_TOKENS = {"NL", "NOLUNCH"}
+DAY_TRADE_TOKENS = {"DT", "TRADE", "DAYTRADE", "SWAP"}
 
 NON_DUTY_CODES = (
     PTO_PAID_CODES | FIELD_TRIP_CODES | SICK_CODES | MARKER_ONLY_CODES
@@ -264,6 +265,7 @@ class ScheduledItem:
     end_dt: datetime | None
     effective_end_dt: datetime | None
     duration_hours: float
+    base_scheduled_hours: float = 0.0
     worked_hours: float = 0.0
     paid_hours: float = 0.0
     overtime_hours: float = 0.0
@@ -437,8 +439,8 @@ class WscShifterClient:
     def _resolve_shift_overlaps(self, items: list[ScheduledItem]) -> None:
         """Trim overlapping back-to-back doubles (e.g., 3H 21:00-07:30 into 1H 06:00-14:30).
 
-        Meals on doubles are paid, so the continuation shift credits the full remaining
-        wall-clock span (e.g., 07:30 -> 14:30 = 7.0h worked).
+        Meals on doubles (including day-trade doubles) are paid, so the continuation
+        credits the full remaining clock span (e.g., 07:30 -> 14:30 = 7.0h worked).
         """
         timed_work = [
             i
@@ -451,16 +453,26 @@ class WscShifterClient:
         for cur in timed_work:
             if prev is not None and prev.effective_end_dt and cur.start_dt:
                 if cur.start_dt < prev.effective_end_dt:
+                    overlap_hrs = (
+                        prev.effective_end_dt - cur.start_dt
+                    ).total_seconds() / 3600.0
                     cur.start_dt = prev.effective_end_dt
                     cur.was_overlap_trimmed = True
 
                     if cur.effective_end_dt and cur.effective_end_dt <= cur.start_dt:
                         cur.duration_hours = 0.0
+                        cur.base_scheduled_hours = 0.0
                     else:
                         rem_hrs = (
                             cur.effective_end_dt - cur.start_dt
                         ).total_seconds() / 3600.0
                         cur.duration_hours = max(0.0, rem_hrs)
+                        # Base traded shift cap shrinks only by overlap (meal is paid on double)
+                        base_wall_end = cur.end_dt or cur.effective_end_dt
+                        base_rem = max(
+                            0.0, (base_wall_end - cur.start_dt).total_seconds() / 3600.0
+                        )
+                        cur.base_scheduled_hours = base_rem if overlap_hrs > 0 else cur.base_scheduled_hours
 
             if cur.duration_hours > 0:
                 prev = cur
@@ -654,7 +666,7 @@ class WscShifterClient:
 
             is_ot_note = _note_has_token(item.notes, {"OT", "OVERTIME", "RDO"})
             is_dt_force = _note_has_token(item.notes, {"2X", "DT2X", "DOUBLETIME"})
-            is_day_trade = _note_has_token(item.notes, {"DT", "TRADE", "DAYTRADE", "SWAP"})
+            is_day_trade = _note_has_token(item.notes, DAY_TRADE_TOKENS)
             yr = item.day.year
             if yr not in holiday_cache:
                 holiday_cache[yr] = united_contract_holidays(yr)
@@ -664,7 +676,7 @@ class WscShifterClient:
 
             no_lunch_bonus = 0.5 if (item.has_no_lunch and not item.was_overlap_trimmed) else 0.0
             total_worked = item.duration_hours + no_lunch_bonus
-            base_shift_hrs = item.shift.duration_hours or 10.0
+            base_shift_hrs = item.base_scheduled_hours or item.shift.duration_hours or 10.0
             item.worked_hours = total_worked
 
             start_cum = bucket_prior_worked
@@ -674,7 +686,53 @@ class WscShifterClient:
             is_same_bucket_continuation = start_cum > 0.0
             jc_suffix = f" + JC ({_format_hhmm_total(item.jc_hours)})" if item.has_jc else ""
 
-            if (is_ot_note and not is_day_trade) and not is_same_bucket_continuation:
+            if is_day_trade:
+                # Day-Trade (including Day-Trade Doubles!):
+                # Traded shift hours are ALWAYS Straight Time (1.0x), or 1.5x if worked on a Holiday.
+                # Only genuine extra holdover beyond the traded shift (4-Over / NL / JC) hits OT!
+                trade_base_hrs = min(total_worked, base_shift_hrs)
+                extra_beyond_trade = max(0.0, total_worked - trade_base_hrs)
+
+                if is_holiday:
+                    item.holiday_1_5x_hours = trade_base_hrs
+                    base_paid = trade_base_hrs * 1.5
+                    rule_prefix = (
+                        "Holiday Day-Trade Double (1.5x)"
+                        if is_same_bucket_continuation
+                        else "Holiday Day-Trade (1.5x)"
+                    )
+                else:
+                    item.straight_1x_hours = trade_base_hrs
+                    base_paid = trade_base_hrs * 1.0
+                    rule_prefix = (
+                        "Day-Trade Double (1.0x)"
+                        if is_same_bucket_continuation
+                        else "Day-Trade (1.0x)"
+                    )
+
+                # If there was holdover/NL/JC tacked onto the end of a day-trade, evaluate against 12h clock
+                ot_win_start = start_cum + trade_base_hrs
+                hrs_15 = (
+                    max(0.0, min(end_cum, 12.0) - ot_win_start)
+                    if (extra_beyond_trade > 0 and ot_win_start < 12.0)
+                    else 0.0
+                )
+                hrs_20 = (
+                    max(0.0, end_cum - max(ot_win_start, 12.0))
+                    if extra_beyond_trade > 0
+                    else 0.0
+                )
+                item.ot_1_5x_hours = hrs_15
+                item.dt_2x_hours = hrs_20
+                item.overtime_hours = hrs_15 + hrs_20
+                item.paid_hours = base_paid + hrs_15 * 1.5 + hrs_20 * 2.0
+                item.pay_rule = (
+                    f"{rule_prefix}{jc_suffix}"
+                    if item.has_jc
+                    else (f"{rule_prefix} + OT" if extra_beyond_trade > 0 else rule_prefix)
+                )
+
+            elif is_ot_note and not is_same_bucket_continuation:
                 if last_rdo_bucket != bucket:
                     rdo_ot_workdays_in_off_block += 1
                     last_rdo_bucket = bucket
@@ -702,7 +760,7 @@ class WscShifterClient:
                 item.paid_hours = total_worked * 2.0
                 item.pay_rule = f"RDO Double Continuation (2.0x){jc_suffix}"
             else:
-                if not is_day_trade and not is_same_bucket_continuation:
+                if not is_same_bucket_continuation:
                     rdo_ot_workdays_in_off_block = 0
                     last_rdo_bucket = None
 
@@ -719,7 +777,7 @@ class WscShifterClient:
                 elif reg_hrs > 0:
                     item.straight_1x_hours = reg_hrs
                     reg_paid = reg_hrs * 1.0
-                    rule_prefix = "Day-Trade (1.0x)" if is_day_trade else "Regular (1.0x)"
+                    rule_prefix = "Regular (1.0x)"
                 else:
                     reg_paid = 0.0
                     rule_prefix = "Double Continuation"
@@ -858,6 +916,7 @@ class WscShifterClient:
                         )
                         eff_end = en_dt + timedelta(hours=holdover_hrs - early_out_hrs)
                         tot_dur = max(0.0, s.duration_hours + holdover_hrs - early_out_hrs)
+                        base_sched = max(0.0, (s.duration_hours or 10.0) - early_out_hrs)
                         items.append(
                             ScheduledItem(
                                 day=d_obj,
@@ -868,6 +927,7 @@ class WscShifterClient:
                                 end_dt=en_dt,
                                 effective_end_dt=eff_end,
                                 duration_hours=tot_dur,
+                                base_scheduled_hours=base_sched,
                                 notes=notes,
                                 has_4_over=has_4,
                                 has_no_lunch=(no_lunch_flag and idx == 0),
@@ -889,6 +949,7 @@ class WscShifterClient:
                                 end_dt=en_dt,
                                 effective_end_dt=en_dt if s.is_work else None,
                                 duration_hours=s.duration_hours + (extra_ot if idx == 0 else 0.0),
+                                base_scheduled_hours=s.duration_hours,
                                 notes=("OT " + (notes or "")).strip() if standalone_ot else notes,
                             )
                         )
