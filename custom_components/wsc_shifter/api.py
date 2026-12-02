@@ -437,10 +437,12 @@ class WscShifterClient:
         return sorted(rule_map.items(), key=lambda x: x[0])
 
     def _resolve_shift_overlaps(self, items: list[ScheduledItem]) -> None:
-        """Trim overlapping back-to-back doubles (e.g., 3H 21:00-07:30 into 1H 06:00-14:30).
+        """Trim overlapping back-to-back doubles (e.g., 3H->1H or 1H->2H).
 
-        Meals on doubles (including day-trade doubles) are paid, so the continuation
-        credits the full remaining clock span (e.g., 07:30 -> 14:30 = 7.0h worked).
+        - Overtime Double: Meals are paid -> credits full remaining wall-clock span.
+        - Day-Trade Double ('DT' in notes): No paid meal and no change in end time ->
+          subtracts overlap_hrs from the traded shift's paid duration (e.g., 1H 06:00-14:30
+          into 2H 13:30-22:00 overlaps 1.0h -> 8.0h + (8.0h - 1.0h) = 15.0h straight time).
         """
         timed_work = [
             i
@@ -459,20 +461,27 @@ class WscShifterClient:
                     cur.start_dt = prev.effective_end_dt
                     cur.was_overlap_trimmed = True
 
+                    is_dt_double = _note_has_token(
+                        cur.notes, DAY_TRADE_TOKENS
+                    ) or _note_has_token(prev.notes, DAY_TRADE_TOKENS)
+
                     if cur.effective_end_dt and cur.effective_end_dt <= cur.start_dt:
                         cur.duration_hours = 0.0
                         cur.base_scheduled_hours = 0.0
+                    elif is_dt_double:
+                        cur.duration_hours = max(0.0, cur.duration_hours - overlap_hrs)
+                        cur.base_scheduled_hours = max(
+                            0.0, cur.base_scheduled_hours - overlap_hrs
+                        )
                     else:
                         rem_hrs = (
                             cur.effective_end_dt - cur.start_dt
                         ).total_seconds() / 3600.0
                         cur.duration_hours = max(0.0, rem_hrs)
-                        # Base traded shift cap shrinks only by overlap (meal is paid on double)
                         base_wall_end = cur.end_dt or cur.effective_end_dt
-                        base_rem = max(
+                        cur.base_scheduled_hours = max(
                             0.0, (base_wall_end - cur.start_dt).total_seconds() / 3600.0
                         )
-                        cur.base_scheduled_hours = base_rem if overlap_hrs > 0 else cur.base_scheduled_hours
 
             if cur.duration_hours > 0:
                 prev = cur
@@ -686,10 +695,10 @@ class WscShifterClient:
             is_same_bucket_continuation = start_cum > 0.0
             jc_suffix = f" + JC ({_format_hhmm_total(item.jc_hours)})" if item.has_jc else ""
 
-            if is_day_trade:
-                # Day-Trade (including Day-Trade Doubles!):
-                # Traded shift hours are ALWAYS Straight Time (1.0x), or 1.5x if worked on a Holiday.
-                # Only genuine extra holdover beyond the traded shift (4-Over / NL / JC) hits OT!
+            if is_day_trade or (is_same_bucket_continuation and item.was_overlap_trimmed and not is_ot_note and item.base_scheduled_hours < (item.shift.duration_hours or 10.0)):
+                # Day-Trade (including Day-Trade Doubles):
+                # Traded shift hours are Straight Time (1.0x), or 1.5x if worked on a Holiday.
+                # Only extra holdover beyond the traded shift (4-Over / NL / JC) hits OT.
                 trade_base_hrs = min(total_worked, base_shift_hrs)
                 extra_beyond_trade = max(0.0, total_worked - trade_base_hrs)
 
@@ -710,7 +719,6 @@ class WscShifterClient:
                         else "Day-Trade (1.0x)"
                     )
 
-                # If there was holdover/NL/JC tacked onto the end of a day-trade, evaluate against 12h clock
                 ot_win_start = start_cum + trade_base_hrs
                 hrs_15 = (
                     max(0.0, min(end_cum, 12.0) - ot_win_start)
