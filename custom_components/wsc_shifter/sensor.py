@@ -1,8 +1,8 @@
-"""Sensors for Work Shift Calendar (Worked To-Date vs Future Scheduled, Pay Period & Monthly)."""
+"""Sensors for Work Shift Calendar (Day-Reset Split Worked vs Future, Pay Period & Monthly)."""
 from __future__ import annotations
 
 import calendar as pycal
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -12,38 +12,131 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_point_in_time
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 import homeassistant.util.dt as dt_util
 
-from .api import HoursSummary, ScheduledItem, extract_backup_date, get_pay_period_bounds
+from .api import (
+    HoursSummary,
+    ScheduledItem,
+    compute_workday_bucket,
+    extract_backup_date,
+    get_pay_period_bounds,
+)
 from .const import DOMAIN
 from .coordinator import WscShifterCoordinator
+
+
+def _parse_reset_str(rst_str: str) -> time:
+    """Parse 'HH:MM' active reset string into a time object (defaults to 21:00)."""
+    try:
+        h, m = rst_str.strip().split(":", 1)
+        return time(int(h), int(m))
+    except Exception:
+        return time(21, 0)
+
+
+def _item_in_worked_window(item: ScheduledItem, now: datetime) -> bool:
+    """Return True once 'now' has reached this item's 24h day-reset bucket (or shift start).
+
+    - Timed shifts (e.g. 21:00 3H or 07:00 Class): compares item's 24h workday bucket
+      against the currently active 24h workday bucket at `now`, OR `start_dt <= now`.
+      Example on Dec 1 at 19:59 (reset 21:00):
+        * Active bucket is Nov 30 21:00 -> Dec 1 21:00.
+        * A Dec 1 07:00 Class belongs to Nov 30 21:00 bucket -> Worked!
+        * A Dec 1 21:00 3H shift belongs to Dec 1 21:00 bucket -> stays Future until 21:00!
+    - All-day items (VDAT, FloH, Sick, FT): flip at the active day-reset boundary on
+      the evening prior (when that workday begins) or if item.day < now.date().
+    """
+    rst_t = _parse_reset_str(item.active_reset_time)
+    active_bucket = compute_workday_bucket(now, rst_t)
+
+    if not item.all_day and item.start_dt is not None:
+        item_bucket = compute_workday_bucket(item.start_dt, rst_t)
+        return item_bucket <= active_bucket or item.start_dt <= now
+
+    # All-day non-timed credit (VDAT, Sick, FT): align to the workday that covers item.day
+    # Under a >=12:00 evening reset (like 21:00), Tuesday's midnight shift/PTO starts Monday 21:00;
+    # under a morning reset (like 06:00), Tuesday's workday starts Tuesday 06:00.
+    if rst_t.hour >= 12:
+        item_reset_start = datetime.combine(
+            item.day - timedelta(days=1), rst_t, tzinfo=now.tzinfo
+        )
+    else:
+        item_reset_start = datetime.combine(item.day, rst_t, tzinfo=now.tzinfo)
+    return now >= item_reset_start
+
+
+def _accumulate_item(tot: HoursSummary, i: ScheduledItem) -> None:
+    tot.worked_hours += i.worked_hours
+    tot.paid_hours += i.paid_hours
+    tot.straight_1x_hours += i.straight_1x_hours
+    tot.holiday_1_5x_hours += i.holiday_1_5x_hours
+    tot.ot_1_5x_hours += i.ot_1_5x_hours
+    tot.ft_1_75x_hours += i.ft_1_75x_hours
+    tot.dt_2x_hours += i.dt_2x_hours
+    tot.pto_paid_hours += i.pto_paid_hours
+    tot.jc_hours += i.jc_hours
+    tot.class_guarantee_hours += i.class_guarantee_hours
+    if i.worked_hours > 0 and not i.shift.is_field_trip:
+        tot.shifts_count += 1
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coord: WscShifterCoordinator = entry.runtime_data
-    async_add_entities(
-        [
-            WscStatusSensor(coord, entry),
-            WscShiftAreaSensor(coord, entry),
-            WscNextShiftSensor(coord, entry),
-            WscPayPeriodWorkedSensor(coord, entry),
-            WscPayPeriodPaidSensor(coord, entry),
-            WscPayPeriodFutureScheduledSensor(coord, entry),
-            WscPayPeriodFuturePaidSensor(coord, entry),
-            WscMonthWorkedSensor(coord, entry),
-            WscMonthPaidSensor(coord, entry),
-            WscMonthFutureScheduledSensor(coord, entry),
-            WscMonthFuturePaidSensor(coord, entry),
-            WscNextPaydaySensor(coord, entry),
-            WscBackupFileSensor(coord, entry),
-        ]
-    )
+    entities: list[_BaseWscSensor] = [
+        WscStatusSensor(coord, entry),
+        WscShiftAreaSensor(coord, entry),
+        WscNextShiftSensor(coord, entry),
+        WscPayPeriodWorkedSensor(coord, entry),
+        WscPayPeriodPaidSensor(coord, entry),
+        WscPayPeriodFutureScheduledSensor(coord, entry),
+        WscPayPeriodFuturePaidSensor(coord, entry),
+        WscMonthWorkedSensor(coord, entry),
+        WscMonthPaidSensor(coord, entry),
+        WscMonthFutureScheduledSensor(coord, entry),
+        WscMonthFuturePaidSensor(coord, entry),
+        WscNextPaydaySensor(coord, entry),
+        WscBackupFileSensor(coord, entry),
+    ]
+    async_add_entities(entities)
+
+    # Schedule an exact state refresh every day right on the active_day_reset second (e.g. 21:00:00)
+    unsub_holder: list[CALLBACK_TYPE | None] = [None]
+
+    @callback
+    def _schedule_next_reset_tick() -> None:
+        now = dt_util.now()
+        rst_t = _parse_reset_str(coord.data.active_day_reset)
+        nxt_tick = datetime.combine(now.date(), rst_t, tzinfo=now.tzinfo)
+        if nxt_tick <= now:
+            nxt_tick += timedelta(days=1)
+        # Add 1 second buffer so `now >= reset` is guaranteed True when callback fires
+        nxt_tick += timedelta(seconds=1)
+
+        @callback
+        def _on_reset_boundary(_now: datetime) -> None:
+            for ent in entities:
+                if ent.hass is not None:
+                    ent.async_write_ha_state()
+            _schedule_next_reset_tick()
+
+        unsub_holder[0] = async_track_point_in_time(hass, _on_reset_boundary, nxt_tick)
+
+    _schedule_next_reset_tick()
+
+    @callback
+    def _cleanup_timer() -> None:
+        if unsub_holder[0] is not None:
+            unsub_holder[0]()
+            unsub_holder[0] = None
+
+    entry.async_on_unload(_cleanup_timer)
 
 
 class _BaseWscSensor(CoordinatorEntity[WscShifterCoordinator], SensorEntity):
@@ -77,6 +170,13 @@ class _BaseWscSensor(CoordinatorEntity[WscShifterCoordinator], SensorEntity):
                 return ("commute", item)
         return (None, None)
 
+    def _active_workday_reference_date(self) -> date:
+        """Anchor Pay Period & Month selection to the active day-reset clock."""
+        now = dt_util.now()
+        rst_t = _parse_reset_str(self.coordinator.data.active_day_reset)
+        bucket = compute_workday_bucket(now, rst_t)
+        return bucket.date()
+
     def _month_bounds(self) -> tuple[date, date]:
         today = dt_util.now().date()
         last_day = pycal.monthrange(today.year, today.month)[1]
@@ -85,12 +185,21 @@ class _BaseWscSensor(CoordinatorEntity[WscShifterCoordinator], SensorEntity):
     def _split_summaries(
         self, start: date, end: date
     ) -> tuple[HoursSummary, HoursSummary, HoursSummary]:
-        """Return (worked_past_and_today, future_scheduled, projected_full_total)."""
-        today = dt_util.now().date()
-        snap = self.coordinator.data
-        worked = snap.summarize_range(start, min(end, today))
-        future = snap.summarize_range(max(start, today + timedelta(days=1)), end)
-        projected = snap.summarize_range(start, end)
+        """Partition [start, end] items into (worked, future, projected) at exact day-reset time."""
+        now = dt_util.now()
+        worked = HoursSummary()
+        future = HoursSummary()
+        projected = HoursSummary()
+
+        for item in self.coordinator.data.items:
+            if not (start <= item.day <= end):
+                continue
+            _accumulate_item(projected, item)
+            if _item_in_worked_window(item, now):
+                _accumulate_item(worked, item)
+            else:
+                _accumulate_item(future, item)
+
         return worked, future, projected
 
     @staticmethod
@@ -218,7 +327,7 @@ class WscNextShiftSensor(_BaseWscSensor):
 
 
 # ==========================================================
-# PAY PERIOD SENSORS (PAST/TODAY WORKED vs FUTURE SCHEDULED)
+# PAY PERIOD SENSORS (SPLITS AT EXACT DAY-RESET BOUNDARY)
 # ==========================================================
 
 
@@ -233,13 +342,13 @@ class WscPayPeriodWorkedSensor(_BaseWscSensor):
 
     @property
     def native_value(self) -> float:
-        start, end, _ = get_pay_period_bounds(dt_util.now().date())
+        start, end, _ = get_pay_period_bounds(self._active_workday_reference_date())
         worked, _, _ = self._split_summaries(start, end)
         return round(worked.worked_hours, 2)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        start, end, payday = get_pay_period_bounds(dt_util.now().date())
+        start, end, payday = get_pay_period_bounds(self._active_workday_reference_date())
         worked, future, projected = self._split_summaries(start, end)
         return {
             "period_start": start.isoformat(),
@@ -262,13 +371,13 @@ class WscPayPeriodPaidSensor(_BaseWscSensor):
 
     @property
     def native_value(self) -> float:
-        start, end, _ = get_pay_period_bounds(dt_util.now().date())
+        start, end, _ = get_pay_period_bounds(self._active_workday_reference_date())
         worked, _, _ = self._split_summaries(start, end)
         return round(worked.paid_hours, 2)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        start, end, payday = get_pay_period_bounds(dt_util.now().date())
+        start, end, payday = get_pay_period_bounds(self._active_workday_reference_date())
         worked, future, projected = self._split_summaries(start, end)
         prev_start = start - timedelta(days=14)
         prev_end = start - timedelta(days=1)
@@ -300,18 +409,19 @@ class WscPayPeriodFutureScheduledSensor(_BaseWscSensor):
 
     @property
     def native_value(self) -> float:
-        start, end, _ = get_pay_period_bounds(dt_util.now().date())
+        start, end, _ = get_pay_period_bounds(self._active_workday_reference_date())
         _, future, _ = self._split_summaries(start, end)
         return round(future.worked_hours, 2)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        start, end, payday = get_pay_period_bounds(dt_util.now().date())
+        start, end, payday = get_pay_period_bounds(self._active_workday_reference_date())
         worked, future, projected = self._split_summaries(start, end)
         return {
             "period_start": start.isoformat(),
             "period_end": end.isoformat(),
             "payday_friday": payday.isoformat(),
+            "active_day_reset": self.coordinator.data.active_day_reset,
             **future.as_attributes(),
             **self._projection_rollups(worked, future, projected),
         }
@@ -328,25 +438,26 @@ class WscPayPeriodFuturePaidSensor(_BaseWscSensor):
 
     @property
     def native_value(self) -> float:
-        start, end, _ = get_pay_period_bounds(dt_util.now().date())
+        start, end, _ = get_pay_period_bounds(self._active_workday_reference_date())
         _, future, _ = self._split_summaries(start, end)
         return round(future.paid_hours, 2)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        start, end, payday = get_pay_period_bounds(dt_util.now().date())
+        start, end, payday = get_pay_period_bounds(self._active_workday_reference_date())
         worked, future, projected = self._split_summaries(start, end)
         return {
             "period_start": start.isoformat(),
             "period_end": end.isoformat(),
             "payday_friday": payday.isoformat(),
+            "active_day_reset": self.coordinator.data.active_day_reset,
             **future.as_attributes(),
             **self._projection_rollups(worked, future, projected),
         }
 
 
 # ==========================================================
-# MONTHLY SENSORS (PAST/TODAY WORKED vs FUTURE SCHEDULED)
+# MONTHLY SENSORS (SPLITS AT EXACT DAY-RESET BOUNDARY)
 # ==========================================================
 
 
@@ -370,6 +481,7 @@ class WscMonthWorkedSensor(_BaseWscSensor):
         start, end = self._month_bounds()
         worked, future, projected = self._split_summaries(start, end)
         return {
+            "active_day_reset": self.coordinator.data.active_day_reset,
             **worked.as_attributes(),
             **self._projection_rollups(worked, future, projected),
         }
@@ -395,6 +507,7 @@ class WscMonthPaidSensor(_BaseWscSensor):
         start, end = self._month_bounds()
         worked, future, projected = self._split_summaries(start, end)
         return {
+            "active_day_reset": self.coordinator.data.active_day_reset,
             **worked.as_attributes(),
             **self._projection_rollups(worked, future, projected),
         }
@@ -420,6 +533,7 @@ class WscMonthFutureScheduledSensor(_BaseWscSensor):
         start, end = self._month_bounds()
         worked, future, projected = self._split_summaries(start, end)
         return {
+            "active_day_reset": self.coordinator.data.active_day_reset,
             **future.as_attributes(),
             **self._projection_rollups(worked, future, projected),
         }
@@ -445,6 +559,7 @@ class WscMonthFuturePaidSensor(_BaseWscSensor):
         start, end = self._month_bounds()
         worked, future, projected = self._split_summaries(start, end)
         return {
+            "active_day_reset": self.coordinator.data.active_day_reset,
             **future.as_attributes(),
             **self._projection_rollups(worked, future, projected),
         }
