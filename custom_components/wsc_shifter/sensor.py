@@ -1,8 +1,8 @@
-"""Sensors for Work Shift Calendar (Worked vs Paid Hours, Pay Period & Monthly)."""
+"""Sensors for Work Shift Calendar (Worked To-Date vs Future Scheduled, Pay Period & Monthly)."""
 from __future__ import annotations
 
 import calendar as pycal
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -18,7 +18,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 import homeassistant.util.dt as dt_util
 
-from .api import ScheduledItem, extract_backup_date, get_pay_period_bounds
+from .api import HoursSummary, ScheduledItem, extract_backup_date, get_pay_period_bounds
 from .const import DOMAIN
 from .coordinator import WscShifterCoordinator
 
@@ -34,8 +34,12 @@ async def async_setup_entry(
             WscNextShiftSensor(coord, entry),
             WscPayPeriodWorkedSensor(coord, entry),
             WscPayPeriodPaidSensor(coord, entry),
+            WscPayPeriodFutureScheduledSensor(coord, entry),
+            WscPayPeriodFuturePaidSensor(coord, entry),
             WscMonthWorkedSensor(coord, entry),
             WscMonthPaidSensor(coord, entry),
+            WscMonthFutureScheduledSensor(coord, entry),
+            WscMonthFuturePaidSensor(coord, entry),
             WscNextPaydaySensor(coord, entry),
             WscBackupFileSensor(coord, entry),
         ]
@@ -72,6 +76,44 @@ class _BaseWscSensor(CoordinatorEntity[WscShifterCoordinator], SensorEntity):
             ):
                 return ("commute", item)
         return (None, None)
+
+    def _month_bounds(self) -> tuple[date, date]:
+        today = dt_util.now().date()
+        last_day = pycal.monthrange(today.year, today.month)[1]
+        return date(today.year, today.month, 1), date(today.year, today.month, last_day)
+
+    def _split_summaries(
+        self, start: date, end: date
+    ) -> tuple[HoursSummary, HoursSummary, HoursSummary]:
+        """Return (worked_past_and_today, future_scheduled, projected_full_total)."""
+        today = dt_util.now().date()
+        snap = self.coordinator.data
+        worked = snap.summarize_range(start, min(end, today))
+        future = snap.summarize_range(max(start, today + timedelta(days=1)), end)
+        projected = snap.summarize_range(start, end)
+        return worked, future, projected
+
+    @staticmethod
+    def _projection_rollups(
+        worked: HoursSummary, future: HoursSummary, projected: HoursSummary
+    ) -> dict[str, Any]:
+        w_attr = worked.as_attributes()
+        f_attr = future.as_attributes()
+        p_attr = projected.as_attributes()
+        return {
+            "worked_to_date_hours": w_attr["worked_hours"],
+            "worked_to_date_hhmm": w_attr["worked_hhmm"],
+            "paid_to_date_hours": w_attr["paid_hours"],
+            "paid_to_date_hhmm": w_attr["paid_hhmm"],
+            "future_scheduled_hours": f_attr["worked_hours"],
+            "future_scheduled_hhmm": f_attr["worked_hhmm"],
+            "future_paid_hours": f_attr["paid_hours"],
+            "future_paid_hhmm": f_attr["paid_hhmm"],
+            "projected_worked_hours": p_attr["worked_hours"],
+            "projected_worked_hhmm": p_attr["worked_hhmm"],
+            "projected_paid_hours": p_attr["paid_hours"],
+            "projected_paid_hhmm": p_attr["paid_hhmm"],
+        }
 
 
 class WscStatusSensor(_BaseWscSensor):
@@ -175,6 +217,11 @@ class WscNextShiftSensor(_BaseWscSensor):
         }
 
 
+# ==========================================================
+# PAY PERIOD SENSORS (PAST/TODAY WORKED vs FUTURE SCHEDULED)
+# ==========================================================
+
+
 class WscPayPeriodWorkedSensor(_BaseWscSensor):
     _attr_name = "Pay Period Hours Worked"
     _attr_native_unit_of_measurement = "h"
@@ -187,18 +234,20 @@ class WscPayPeriodWorkedSensor(_BaseWscSensor):
     @property
     def native_value(self) -> float:
         start, end, _ = get_pay_period_bounds(dt_util.now().date())
-        return round(self.coordinator.data.summarize_range(start, end).worked_hours, 2)
+        worked, _, _ = self._split_summaries(start, end)
+        return round(worked.worked_hours, 2)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         start, end, payday = get_pay_period_bounds(dt_util.now().date())
-        summary = self.coordinator.data.summarize_range(start, end)
+        worked, future, projected = self._split_summaries(start, end)
         return {
             "period_start": start.isoformat(),
             "period_end": end.isoformat(),
             "payday_friday": payday.isoformat(),
             "active_day_reset": self.coordinator.data.active_day_reset,
-            **summary.as_attributes(),
+            **worked.as_attributes(),
+            **self._projection_rollups(worked, future, projected),
         }
 
 
@@ -214,27 +263,91 @@ class WscPayPeriodPaidSensor(_BaseWscSensor):
     @property
     def native_value(self) -> float:
         start, end, _ = get_pay_period_bounds(dt_util.now().date())
-        return round(self.coordinator.data.summarize_range(start, end).paid_hours, 2)
+        worked, _, _ = self._split_summaries(start, end)
+        return round(worked.paid_hours, 2)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         start, end, payday = get_pay_period_bounds(dt_util.now().date())
-        summary = self.coordinator.data.summarize_range(start, end)
-        prev_start = start - (end - start) - date.resolution
-        prev_end = start - date.resolution
+        worked, future, projected = self._split_summaries(start, end)
+        prev_start = start - timedelta(days=14)
+        prev_end = start - timedelta(days=1)
         prev_summary = self.coordinator.data.summarize_range(prev_start, prev_end)
+        prev_attr = prev_summary.as_attributes()
         return {
             "period_start": start.isoformat(),
             "period_end": end.isoformat(),
             "payday_friday": payday.isoformat(),
             "active_day_reset": self.coordinator.data.active_day_reset,
-            **summary.as_attributes(),
+            **worked.as_attributes(),
+            **self._projection_rollups(worked, future, projected),
             "previous_period_range": f"{prev_start.isoformat()} to {prev_end.isoformat()}",
-            "previous_period_worked": round(prev_summary.worked_hours, 2),
-            "previous_period_worked_hhmm": prev_summary.as_attributes()["worked_hhmm"],
-            "previous_period_paid": round(prev_summary.paid_hours, 2),
-            "previous_period_paid_hhmm": prev_summary.as_attributes()["paid_hhmm"],
+            "previous_period_worked": prev_attr["worked_hours"],
+            "previous_period_worked_hhmm": prev_attr["worked_hhmm"],
+            "previous_period_paid": prev_attr["paid_hours"],
+            "previous_period_paid_hhmm": prev_attr["paid_hhmm"],
         }
+
+
+class WscPayPeriodFutureScheduledSensor(_BaseWscSensor):
+    _attr_name = "Pay Period Future Scheduled Hours"
+    _attr_native_unit_of_measurement = "h"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:calendar-clock-outline"
+
+    def __init__(self, coord: WscShifterCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coord, entry, "pay_period_future_scheduled_hours")
+
+    @property
+    def native_value(self) -> float:
+        start, end, _ = get_pay_period_bounds(dt_util.now().date())
+        _, future, _ = self._split_summaries(start, end)
+        return round(future.worked_hours, 2)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        start, end, payday = get_pay_period_bounds(dt_util.now().date())
+        worked, future, projected = self._split_summaries(start, end)
+        return {
+            "period_start": start.isoformat(),
+            "period_end": end.isoformat(),
+            "payday_friday": payday.isoformat(),
+            **future.as_attributes(),
+            **self._projection_rollups(worked, future, projected),
+        }
+
+
+class WscPayPeriodFuturePaidSensor(_BaseWscSensor):
+    _attr_name = "Pay Period Future Paid Hours"
+    _attr_native_unit_of_measurement = "h"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:cash-fast"
+
+    def __init__(self, coord: WscShifterCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coord, entry, "pay_period_future_paid_hours")
+
+    @property
+    def native_value(self) -> float:
+        start, end, _ = get_pay_period_bounds(dt_util.now().date())
+        _, future, _ = self._split_summaries(start, end)
+        return round(future.paid_hours, 2)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        start, end, payday = get_pay_period_bounds(dt_util.now().date())
+        worked, future, projected = self._split_summaries(start, end)
+        return {
+            "period_start": start.isoformat(),
+            "period_end": end.isoformat(),
+            "payday_friday": payday.isoformat(),
+            **future.as_attributes(),
+            **self._projection_rollups(worked, future, projected),
+        }
+
+
+# ==========================================================
+# MONTHLY SENSORS (PAST/TODAY WORKED vs FUTURE SCHEDULED)
+# ==========================================================
 
 
 class WscMonthWorkedSensor(_BaseWscSensor):
@@ -246,20 +359,20 @@ class WscMonthWorkedSensor(_BaseWscSensor):
     def __init__(self, coord: WscShifterCoordinator, entry: ConfigEntry) -> None:
         super().__init__(coord, entry, "month_hours")
 
-    def _month_bounds(self) -> tuple[date, date]:
-        today = dt_util.now().date()
-        last_day = pycal.monthrange(today.year, today.month)[1]
-        return date(today.year, today.month, 1), date(today.year, today.month, last_day)
-
     @property
     def native_value(self) -> float:
         start, end = self._month_bounds()
-        return round(self.coordinator.data.summarize_range(start, end).worked_hours, 2)
+        worked, _, _ = self._split_summaries(start, end)
+        return round(worked.worked_hours, 2)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         start, end = self._month_bounds()
-        return self.coordinator.data.summarize_range(start, end).as_attributes()
+        worked, future, projected = self._split_summaries(start, end)
+        return {
+            **worked.as_attributes(),
+            **self._projection_rollups(worked, future, projected),
+        }
 
 
 class WscMonthPaidSensor(_BaseWscSensor):
@@ -271,20 +384,70 @@ class WscMonthPaidSensor(_BaseWscSensor):
     def __init__(self, coord: WscShifterCoordinator, entry: ConfigEntry) -> None:
         super().__init__(coord, entry, "month_hours_paid")
 
-    def _month_bounds(self) -> tuple[date, date]:
-        today = dt_util.now().date()
-        last_day = pycal.monthrange(today.year, today.month)[1]
-        return date(today.year, today.month, 1), date(today.year, today.month, last_day)
-
     @property
     def native_value(self) -> float:
         start, end = self._month_bounds()
-        return round(self.coordinator.data.summarize_range(start, end).paid_hours, 2)
+        worked, _, _ = self._split_summaries(start, end)
+        return round(worked.paid_hours, 2)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         start, end = self._month_bounds()
-        return self.coordinator.data.summarize_range(start, end).as_attributes()
+        worked, future, projected = self._split_summaries(start, end)
+        return {
+            **worked.as_attributes(),
+            **self._projection_rollups(worked, future, projected),
+        }
+
+
+class WscMonthFutureScheduledSensor(_BaseWscSensor):
+    _attr_name = "Monthly Future Scheduled Hours"
+    _attr_native_unit_of_measurement = "h"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:calendar-month-outline"
+
+    def __init__(self, coord: WscShifterCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coord, entry, "month_future_scheduled_hours")
+
+    @property
+    def native_value(self) -> float:
+        start, end = self._month_bounds()
+        _, future, _ = self._split_summaries(start, end)
+        return round(future.worked_hours, 2)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        start, end = self._month_bounds()
+        worked, future, projected = self._split_summaries(start, end)
+        return {
+            **future.as_attributes(),
+            **self._projection_rollups(worked, future, projected),
+        }
+
+
+class WscMonthFuturePaidSensor(_BaseWscSensor):
+    _attr_name = "Monthly Future Paid Hours"
+    _attr_native_unit_of_measurement = "h"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:cash-plus"
+
+    def __init__(self, coord: WscShifterCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coord, entry, "month_future_paid_hours")
+
+    @property
+    def native_value(self) -> float:
+        start, end = self._month_bounds()
+        _, future, _ = self._split_summaries(start, end)
+        return round(future.paid_hours, 2)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        start, end = self._month_bounds()
+        worked, future, projected = self._split_summaries(start, end)
+        return {
+            **future.as_attributes(),
+            **self._projection_rollups(worked, future, projected),
+        }
 
 
 class WscNextPaydaySensor(_BaseWscSensor):
